@@ -1,0 +1,1005 @@
+name: build
+on:
+  push:
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write source files
+        run: |
+          mkdir -p project/app
+          cat > project/app/build.gradle <<'ONEAI_EOF'
+          plugins { id 'com.android.application' }
+          def ks = System.getenv('KS_FILE')
+          def run = (System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int
+          android {
+              namespace 'com.oneai'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.oneai'
+                  minSdk 28
+                  targetSdk 34
+                  versionCode run
+                  versionName "1.${run}"
+                  resValue 'string', 'repo', System.getenv('GITHUB_REPOSITORY') ?: 'none/none'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              signingConfigs {
+                  if (ks) release { storeFile file(ks); storePassword 'oneaipass'; keyAlias 'oneai'; keyPassword 'oneaipass' }
+              }
+              buildTypes { release { signingConfig ks ? signingConfigs.release : signingConfigs.debug } }
+              packaging { jniLibs { useLegacyPackaging true } }
+              lint { checkReleaseBuilds false }
+          }
+          ONEAI_EOF
+          echo 'wrote app/build.gradle'
+          mkdir -p project/app/src/main
+          cat > project/app/src/main/AndroidManifest.xml <<'ONEAI_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+              <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"/>
+              <application android:label="One AI" android:extractNativeLibs="true" android:usesCleartextTraffic="true"
+                  android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".Main" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Node" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="distributed on-device AI node"/>
+                  </service>
+                  <receiver android:name=".Watchdog" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
+                  <receiver android:name=".InstallResult" android:exported="false"/>
+              </application>
+          </manifest>
+          ONEAI_EOF
+          echo 'wrote app/src/main/AndroidManifest.xml'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Controller.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.content.Context;
+          import org.json.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          /** Runs on one phone: collects the others, picks the model, splits it, answers questions. */
+          final class Controller {
+              // name, approx file size MB. Biggest first.
+              private static final String[][] MODELS = {{"9B", "6200"}, {"4B", "3000"}, {"2B", "1400"}, {"0.8B", "600"}};
+
+              static final class Worker {
+                  long offer, seen;
+                  String name;
+              }
+
+              private final Context ctx;
+              private final Map<String, Worker> workers = new java.util.concurrent.ConcurrentSkipListMap<>();
+              private final Map<String, Long> split = new LinkedHashMap<>();
+              private String model = "";
+              private long changedSince = 0, failedAt = 0;
+              private final Set<String> bad = new HashSet<>(); // models that keep crashing
+              private int crashes = 0;
+              volatile String state = "starting";
+              private volatile String history = "";
+              private volatile boolean busy;
+              private ServerSocket socket;
+              private String ip;
+
+              Controller(Context c) {
+                  ctx = c;
+                  L.step("load chat history", () -> {
+                      File f = new File(ctx.getFilesDir(), "chat.txt");
+                      if (f.exists()) try (FileInputStream in = new FileInputStream(f)) { history = Net.text(in); }
+                  });
+              }
+
+              void listen(String addr) throws Exception {
+                  if (socket != null && !socket.isClosed() && addr.equals(ip)) return;
+                  if (socket != null) socket.close();
+                  ip = addr;
+                  ServerSocket s = new ServerSocket(Net.CONTROL, 20, InetAddress.getByName(addr));
+                  socket = s;
+                  new Thread(() -> {
+                      while (!s.isClosed()) L.step("serve phone", () -> {
+                          Socket c = s.accept();
+                          new Thread(() -> L.step("handle request", () -> handle(c))).start();
+                      });
+                  }).start();
+                  L.i("controller listening on " + addr);
+              }
+
+              private void handle(Socket c) throws Exception {
+                  try (Socket s = c) {
+                      s.setSoTimeout(10000);
+                      JSONObject in = new JSONObject(new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8")).readLine());
+                      if (in.has("offer")) report(s.getInetAddress().getHostAddress(), in.getString("name"), in.getLong("offer"));
+                      if (in.has("ask")) ask(in.getString("ask"));
+                      JSONObject out = new JSONObject().put("state", state).put("history", history);
+                      s.getOutputStream().write((out + "\n").getBytes("UTF-8"));
+                  }
+              }
+
+              synchronized void report(String addr, String name, long offer) {
+                  Worker w = workers.get(addr);
+                  if (w == null) {
+                      w = new Worker();
+                      workers.put(addr, w);
+                      L.i("phone joined " + name + " " + addr);
+                  }
+                  w.name = name;
+                  w.offer = offer;
+                  w.seen = System.currentTimeMillis();
+              }
+
+              /** Called every few seconds: reload only when something really changed. */
+              void balance() throws Exception {
+                  long now = System.currentTimeMillis();
+                  Map<String, Long> ready = new LinkedHashMap<>();
+                  long sum = 0;
+                  for (Map.Entry<String, Worker> e : workers.entrySet()) {
+                      Worker w = e.getValue();
+                      if (now - w.seen > 45000 || w.offer < 300) continue;
+                      long o = e.getKey().equals(ip) ? w.offer - 400 : w.offer; // controller also runs the server
+                      if (o < 300) continue;
+                      ready.put(e.getKey(), o);
+                      sum += o;
+                  }
+                  if (!split.isEmpty() && !Engine.alive(Engine.server)) {
+                      L.i("model server stopped unexpectedly");
+                      if (++crashes >= 3) { bad.add(model); crashes = 0; L.i("skipping model " + model + " after 3 failures"); }
+                      split.clear();
+                  }
+                  String[] pick = null;
+                  for (String[] m : MODELS)
+                      if (!bad.contains(m[0]) && Long.parseLong(m[1]) * 12 / 10 + 500 <= sum) { pick = m; break; }
+                  if (pick == null) {
+                      state = "Not enough free RAM (" + sum + " MB). Close apps or add a phone.";
+                      stop();
+                      return;
+                  }
+                  boolean running = Engine.alive(Engine.server);
+                  boolean members = !ready.keySet().equals(split.keySet());
+                  boolean drift = !pick[0].equals(model);
+                  for (String k : ready.keySet())
+                      if (split.containsKey(k) && Math.abs(ready.get(k) - split.get(k)) > split.get(k) / 4) drift = true;
+                  if (running && !members && !drift) { changedSince = 0; updateReady(); return; }
+                  if (running && !members) {
+                      if (changedSince == 0) changedSince = now;
+                      if (now - changedSince < 180000) { updateReady(); return; }
+                  }
+                  if (busy) return;
+                  if (!running && now - failedAt < 30000) return;
+                  failedAt = now;
+
+                  File dir = new File(ctx.getFilesDir(), "models");
+                  dir.mkdirs();
+                  String fileName = "Qwen_Qwen3.5-" + pick[0] + "-Q4_K_M.gguf";
+                  File file = new File(dir, fileName);
+                  if (!file.exists()) {
+                      state = "Downloading Qwen3.5 " + pick[0] + " (about " + pick[1] + " MB)";
+                      L.i(state);
+                      Net.download("https://huggingface.co/bartowski/Qwen_Qwen3.5-" + pick[0] + "-GGUF/resolve/main/" + fileName, file);
+                      L.i("download done");
+                      failedAt = 0;
+                      return; // measure the phones again before loading
+                  }
+                  stop();
+                  StringBuilder rpc = new StringBuilder(), ts = new StringBuilder();
+                  for (Map.Entry<String, Long> e : ready.entrySet()) {
+                      if (rpc.length() > 0) { rpc.append(','); ts.append(','); }
+                      rpc.append(e.getKey()).append(':').append(Net.RPC);
+                      ts.append(e.getValue());
+                  }
+                  split.putAll(ready);
+                  model = pick[0];
+                  changedSince = 0;
+                  state = "Loading Qwen3.5 " + model + " on " + split.size() + " phone(s)";
+                  Engine.server = Engine.start(ctx, "libsrv.so", Arrays.asList("-m", file.getPath(), "--rpc", rpc.toString(),
+                          "-ngl", "999", "-ts", ts.toString(), "-fit", "off", "-c", "2048", "--reasoning", "off",
+                          "--host", ip, "--port", String.valueOf(Net.API)));
+              }
+
+              private void updateReady() {
+                  try {
+                      HttpURLConnection c = Net.open("http://" + ip + ":" + Net.API + "/health");
+                      if (c.getResponseCode() == 200) crashes = 0;
+                      if (c.getResponseCode() == 200) state = "Ready: Qwen3.5 " + model + " on " + split.size() + " phone(s)";
+                  } catch (IOException e) { L.i("model still loading: " + e.getMessage()); }
+              }
+
+              void stop() {
+                  Engine.stopServer();
+                  split.clear();
+              }
+
+              void close() {
+                  stop();
+                  L.step("close controller", () -> { if (socket != null) socket.close(); });
+              }
+
+              private synchronized void add(String text) {
+                  history += text;
+                  if (history.length() > 12000) history = history.substring(history.length() - 12000);
+                  L.step("save chat", () -> {
+                      try (FileOutputStream o = new FileOutputStream(new File(ctx.getFilesDir(), "chat.txt"))) {
+                          o.write(history.getBytes("UTF-8"));
+                      }
+                  });
+              }
+
+              synchronized void ask(String q) {
+                  if (busy) { add("\n(Still answering, send again shortly.)\n"); return; }
+                  if (!state.startsWith("Ready")) { add("\n(Not ready: " + state + ")\n"); return; }
+                  busy = true;
+                  add("\nYou: " + q + "\n");
+                  new Thread(() -> {
+                      boolean ok = L.step("answer question", () -> {
+                          JSONObject body = new JSONObject().put("max_tokens", 512).put("messages",
+                                  new JSONArray().put(new JSONObject().put("role", "user").put("content", q)));
+                          HttpURLConnection c = Net.open("http://" + ip + ":" + Net.API + "/v1/chat/completions");
+                          c.setReadTimeout(900000);
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Content-Type", "application/json");
+                          c.getOutputStream().write(body.toString().getBytes("UTF-8"));
+                          String answer = new JSONObject(Net.text(c.getInputStream())).getJSONArray("choices")
+                                  .getJSONObject(0).getJSONObject("message").getString("content");
+                          add("AI: " + answer.trim() + "\n");
+                      });
+                      if (!ok) add("(Answer failed, see debug file.)\n");
+                      busy = false;
+                  }).start();
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Controller.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Engine.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.content.Context;
+          import android.system.Os;
+          import java.io.*;
+          import java.util.*;
+
+          /** Starts and stops the llama.cpp programs that are packed inside the APK. */
+          final class Engine {
+              static Process rpc, server;
+
+              static Process start(Context c, String binary, List<String> args) throws Exception {
+                  List<String> cmd = new ArrayList<>();
+                  cmd.add(c.getApplicationInfo().nativeLibraryDir + "/" + binary);
+                  cmd.addAll(args);
+                  L.i("start " + binary + " " + args);
+                  ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+                  pb.environment().put("HOME", c.getFilesDir().getPath());
+                  pb.environment().put("XDG_CACHE_HOME", c.getCacheDir().getPath());
+                  pb.environment().put("LLAMA_CACHE", c.getCacheDir().getPath());
+                  Process p = pb.start();
+                  new Thread(() -> L.step("read " + binary, () -> {
+                      try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                          String line;
+                          while ((line = r.readLine()) != null) {
+                              String low = line.toLowerCase(Locale.US);
+                              if (low.contains("error") || low.contains("fail") || low.contains("listening")) L.i(binary + ": " + line);
+                          }
+                      }
+                      L.i(binary + " stopped");
+                  })).start();
+                  return p;
+              }
+
+              static boolean alive(Process p) { return p != null && p.isAlive(); }
+
+              static void stopServer() {
+                  if (server != null) server.destroyForcibly();
+                  server = null;
+              }
+
+              /** RAM used by our own engine programs, so it is not counted as taken by other apps. */
+              static long usedMb() {
+                  long sum = 0;
+                  File[] dirs = new File("/proc").listFiles();
+                  if (dirs == null) return 0;
+                  for (File d : dirs) {
+                      try {
+                          if (!read(new File(d, "cmdline")).contains("/librpc.so")) continue;
+                          String[] s = read(new File(d, "statm")).split(" ");
+                          sum += Long.parseLong(s[1]) * Os.sysconf(android.system.OsConstants._SC_PAGESIZE) >> 20;
+                      } catch (Exception ignored) { /* not a process folder */ }
+                  }
+                  return sum;
+              }
+
+              private static String read(File f) throws IOException {
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      byte[] b = new byte[4096];
+                      int n = in.read(b);
+                      return n <= 0 ? "" : new String(b, 0, n);
+                  }
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Engine.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/InstallResult.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageInstaller;
+
+          public class InstallResult extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) {
+                  L.init(c);
+                  L.step("install result", () -> {
+                      int status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1);
+                      L.i("install status " + status + " " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+                      if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) return;
+                      Intent ask = (Intent) i.getParcelableExtra(Intent.EXTRA_INTENT);
+                      PendingIntent tap = PendingIntent.getActivity(c, 2, ask,
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      c.getSystemService(NotificationManager.class).notify(2, Node.note(c, "Tap to install the update", tap));
+                  });
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/InstallResult.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/L.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.content.Context;
+          import android.util.Log;
+          import java.io.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          /** Records every step. A failed step is logged and the app carries on. */
+          final class L {
+              interface Step { void run() throws Exception; }
+              private static File file;
+              static int errors = 0;
+
+              static synchronized void init(Context c) {
+                  if (file != null) return;
+                  file = new File(c.getFilesDir(), "debug.txt");
+                  Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                      fail("CRASH in " + t.getName(), e);
+                      if (old != null) old.uncaughtException(t, e);
+                  });
+              }
+              static synchronized void i(String msg) {
+                  Log.i("oneai", msg);
+                  if (file == null) return;
+                  if (file.length() > 1_000_000) {
+                      File bak = new File(file.getPath() + ".old");
+                      bak.delete();
+                      file.renameTo(bak);
+                  }
+                  try (FileWriter w = new FileWriter(file, true)) {
+                      w.write(new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date()) + " " + msg + "\n");
+                  } catch (IOException ignored) { }
+              }
+              static void fail(String step, Throwable e) {
+                  errors++;
+                  StringWriter s = new StringWriter();
+                  e.printStackTrace(new PrintWriter(s));
+                  i("ERROR at [" + step + "] " + s);
+              }
+              static boolean step(String name, Step s) {
+                  try { s.run(); return true; }
+                  catch (Throwable e) { fail(name, e); return false; }
+              }
+              static synchronized String tail(int max) {
+                  if (file == null || !file.exists()) return "";
+                  try (RandomAccessFile r = new RandomAccessFile(file, "r")) {
+                      long start = Math.max(0, r.length() - max);
+                      byte[] b = new byte[(int) (r.length() - start)];
+                      r.seek(start);
+                      r.readFully(b);
+                      return new String(b, "UTF-8");
+                  } catch (IOException e) { return e.toString(); }
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/L.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Main.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.text.InputType;
+          import android.view.View;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import java.util.ArrayList;
+
+          public class Main extends Activity {
+              private LinearLayout box;
+              private TextView status, chat;
+              private EditText host, question;
+              private SharedPreferences prefs;
+              private TextToSpeech voice;
+              private String spoken = null;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+
+              private final Runnable refresh = new Runnable() {
+                  @Override public void run() {
+                      L.step("refresh screen", Main.this::draw);
+                      ui.postDelayed(this, 2000);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  L.init(this);
+                  prefs = getSharedPreferences("cfg", 0);
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(32, 48, 32, 48);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+
+                  status = text("");
+                  check("This phone is the controller", "boss", false);
+                  host = field("Controller address (on other phones)");
+                  host.setInputType(InputType.TYPE_CLASS_PHONE);
+                  host.setText(prefs.getString("host", ""));
+                  button("Save address", () -> prefs.edit().putString("host", host.getText().toString().trim()).apply());
+
+                  text("One-time setup: tap each and allow");
+                  button("1. Notifications", () -> {
+                      if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  });
+                  button("2. Unrestricted battery", () -> startActivity(new Intent(
+                          Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))));
+                  button("3. Install updates", () -> startActivity(new Intent(
+                          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()))));
+                  button("4. Autostart (app settings)", () -> startActivity(new Intent(
+                          Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))));
+
+                  check("Show answers on this phone", "show", true);
+                  check("Speak answers", "speak", false);
+                  question = field("Ask something");
+                  button("Send", this::send);
+                  button("Speak question", () -> startActivityForResult(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM), 5));
+                  chat = text("");
+                  chat.setTextIsSelectable(true);
+                  button("Check for update now", () -> new Thread(() -> L.step("manual update", () -> Updater.check(this))).start());
+                  button("Share debug file", () -> startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND)
+                          .setType("text/plain")
+                          .putExtra(Intent.EXTRA_TEXT, "Errors this run: " + L.errors + "\n" + L.tail(100000)), "Debug")));
+
+                  L.step("voice", () -> voice = new TextToSpeech(this, s -> L.i("voice ready " + s)));
+                  Node.start(this);
+              }
+
+              private void draw() {
+                  Controller c = Node.controller;
+                  if (c != null) L.step("controller state", () -> Node.state = c.state);
+                  String ip = Phone.vpnIp();
+                  boolean battery = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+                  boolean installs = getPackageManager().canRequestPackageInstalls();
+                  boolean notes = getSystemService(android.app.NotificationManager.class).areNotificationsEnabled();
+                  status.setText(Node.state + "\n\nThis phone's address: " + (ip == null ? "Tailscale is off" : ip)
+                          + "\n" + Phone.info()
+                          + "\nNotifications " + mark(notes) + "  Battery " + mark(battery) + "  Updates " + mark(installs));
+                  String h = c != null ? historyFromSelf() : Node.history;
+                  chat.setText(prefs.getBoolean("show", true) ? h : "");
+                  int at = h.lastIndexOf("AI: ");
+                  String last = at < 0 ? "" : h.substring(at + 4);
+                  if (spoken != null && !last.equals(spoken) && !last.isEmpty()
+                          && prefs.getBoolean("speak", false) && prefs.getBoolean("show", true) && voice != null)
+                      voice.speak(last, TextToSpeech.QUEUE_FLUSH, null, "a");
+                  spoken = last;
+              }
+
+              private String historyFromSelf() {
+                  // the controller screen reads its own server without blocking the screen
+                  new Thread(() -> L.step("read own chat", () -> {
+                      String me = Phone.vpnIp();
+                      if (me != null) Node.history = Net.call(me, new JSONObject()).getString("history");
+                  })).start();
+                  return Node.history;
+              }
+
+              private void send() {
+                  String q = question.getText().toString().trim();
+                  if (q.isEmpty()) return;
+                  question.setText("");
+                  new Thread(() -> L.step("send question", () -> {
+                      String to = prefs.getBoolean("boss", false) ? Phone.vpnIp() : prefs.getString("host", "");
+                      Net.call(to, new JSONObject().put("ask", q));
+                  })).start();
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req != 5 || data == null) return;
+                  ArrayList<String> words = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                  if (words != null && !words.isEmpty()) question.setText(words.get(0));
+              }
+
+              private static String mark(boolean ok) { return ok ? "OK" : "OFF"; }
+
+              private TextView text(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(16);
+                  t.setPadding(0, 16, 0, 16);
+                  box.addView(t);
+                  return t;
+              }
+
+              private EditText field(String hint) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  box.addView(e);
+                  return e;
+              }
+
+              private void button(String label, L.Step action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener((View v) -> L.step(label, action));
+                  box.addView(b);
+              }
+
+              private void check(String label, String key, boolean def) {
+                  CheckBox b = new CheckBox(this);
+                  b.setText(label);
+                  b.setChecked(prefs.getBoolean(key, def));
+                  b.setOnCheckedChangeListener((v, on) -> prefs.edit().putBoolean(key, on).apply());
+                  box.addView(b);
+              }
+
+              @Override protected void onResume() { super.onResume(); ui.post(refresh); }
+              @Override protected void onPause() { super.onPause(); ui.removeCallbacks(refresh); }
+              @Override protected void onDestroy() {
+                  if (voice != null) voice.shutdown();
+                  super.onDestroy();
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Main.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Net.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import org.json.*;
+          import java.io.*;
+          import java.net.*;
+
+          final class Net {
+              static final int CONTROL = 8765, RPC = 50052, API = 8080;
+
+              /** One JSON line out, one JSON line back. */
+              static JSONObject call(String host, JSONObject msg) throws Exception {
+                  try (Socket s = new Socket()) {
+                      s.connect(new InetSocketAddress(host, CONTROL), 8000);
+                      s.setSoTimeout(10000);
+                      OutputStream o = s.getOutputStream();
+                      o.write((msg.toString() + "\n").getBytes("UTF-8"));
+                      o.flush();
+                      return new JSONObject(new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8")).readLine());
+                  }
+              }
+
+              static HttpURLConnection open(String url) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(20000);
+                  c.setReadTimeout(60000);
+                  c.setRequestProperty("User-Agent", "oneai");
+                  return c;
+              }
+
+              static String text(InputStream in) throws IOException {
+                  ByteArrayOutputStream b = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  for (int n; (n = in.read(buf)) > 0; ) b.write(buf, 0, n);
+                  in.close();
+                  return b.toString("UTF-8");
+              }
+
+              /** Downloads with resume. Android uses Wi-Fi when available, else SIM data. */
+              static void download(String url, File out) throws Exception {
+                  File part = new File(out.getPath() + ".part");
+                  long have = part.length();
+                  HttpURLConnection c = open(url);
+                  if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
+                  int code = c.getResponseCode();
+                  if (code == 416) { part.delete(); throw new IOException("bad partial file, will retry"); }
+                  if (code != 200 && code != 206) throw new IOException("HTTP " + code + " for " + url);
+                  boolean resume = code == 206;
+                  long expect = c.getContentLengthLong() + (resume ? have : 0);
+                  if (c.getContentLengthLong() > out.getParentFile().getUsableSpace())
+                      throw new IOException("not enough storage for " + out.getName());
+                  try (InputStream in = c.getInputStream(); FileOutputStream o = new FileOutputStream(part, resume)) {
+                      byte[] buf = new byte[1 << 16];
+                      for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                  }
+                  if (expect > 0 && part.length() != expect) throw new IOException("download incomplete, will resume");
+                  if (!part.renameTo(out)) throw new IOException("cannot save " + out.getName());
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Net.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Node.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.os.*;
+          import org.json.JSONObject;
+          import java.util.*;
+
+          /** The always-on service. */
+          public class Node extends Service {
+              static volatile String state = "starting", history = "";
+              static volatile Controller controller;
+              private volatile boolean running;
+              private Thread loop;
+              private PowerManager.WakeLock lock;
+              private String rpcIp = "";
+              private long lastUpdate = 0;
+
+              static void start(Context c) {
+                  L.init(c);
+                  L.step("start service", () -> c.startForegroundService(new Intent(c, Node.class)));
+              }
+
+              static Notification note(Context c, String text, PendingIntent tap) {
+                  NotificationManager n = c.getSystemService(NotificationManager.class);
+                  n.createNotificationChannel(new NotificationChannel("node", "One AI", NotificationManager.IMPORTANCE_LOW));
+                  if (tap == null) tap = PendingIntent.getActivity(c, 0, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(c, "node").setSmallIcon(android.R.drawable.stat_notify_sync)
+                          .setContentTitle("One AI").setContentText(text).setContentIntent(tap).build();
+              }
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  L.init(this);
+                  L.step("show notification", () -> {
+                      if (Build.VERSION.SDK_INT >= 34)
+                          startForeground(1, note(this, "running", null), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                      else startForeground(1, note(this, "running", null));
+                  });
+                  Watchdog.schedule(this);
+                  if (loop == null || !loop.isAlive()) {
+                      running = true;
+                      loop = new Thread(this::work);
+                      loop.start();
+                  }
+                  return START_STICKY;
+              }
+
+              private void work() {
+                  L.i("service loop started");
+                  L.step("wake lock", () -> {
+                      lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "oneai:node");
+                      lock.acquire();
+                  });
+                  while (running) {
+                      L.step("check phone", () -> Phone.check(this));
+                      L.step("cluster step", this::cluster);
+                      if (System.currentTimeMillis() - lastUpdate > 30 * 60000) {
+                          lastUpdate = System.currentTimeMillis();
+                          L.step("check update", () -> Updater.check(this));
+                      }
+                      SystemClock.sleep(10000);
+                  }
+              }
+
+              private void cluster() throws Exception {
+                  SharedPreferences p = getSharedPreferences("cfg", 0);
+                  boolean boss = p.getBoolean("boss", false);
+                  String me = Phone.vpnIp();
+                  if (me == null) { state = "Turn on Tailscale"; return; }
+                  if (!Engine.alive(Engine.rpc) || !me.equals(rpcIp)) {
+                      if (Engine.rpc != null) Engine.rpc.destroyForcibly();
+                      rpcIp = me;
+                      Engine.rpc = Engine.start(this, "librpc.so", Arrays.asList("-H", me, "-p", String.valueOf(Net.RPC), "-c"));
+                  }
+                  if (boss) {
+                      if (controller == null) controller = new Controller(getApplicationContext());
+                      controller.listen(me);
+                      controller.report(me, Build.MODEL, Phone.offer);
+                      state = controller.state;
+                      controller.balance();
+                      state = controller.state;
+                  } else {
+                      if (controller != null) { controller.close(); controller = null; }
+                      String host = p.getString("host", "");
+                      if (host.isEmpty()) { state = "Enter the controller address"; return; }
+                      JSONObject r = Net.call(host, new JSONObject().put("name", Build.MODEL).put("offer", Phone.offer));
+                      state = r.getString("state");
+                      history = r.getString("history");
+                  }
+              }
+
+              @Override public void onDestroy() {
+                  L.i("service destroyed");
+                  running = false;
+                  if (controller != null) controller.close();
+                  controller = null;
+                  if (Engine.rpc != null) Engine.rpc.destroyForcibly();
+                  if (lock != null && lock.isHeld()) lock.release();
+              }
+
+              @Override public IBinder onBind(Intent i) { return null; }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Node.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Phone.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.app.ActivityManager;
+          import android.app.KeyguardManager;
+          import android.content.*;
+          import android.os.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+
+          /** Reads this phone's state and decides how much RAM it can lend. */
+          final class Phone {
+              static long total, avail, offer;
+              static int battery;
+              static double temp;
+              static boolean inUse;
+
+              static void check(Context c) throws Exception {
+                  ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+                  ((ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(m);
+                  total = m.totalMem >> 20;
+                  avail = (m.availMem >> 20) + Engine.usedMb();
+                  Intent b = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  battery = 100;
+                  temp = 0;
+                  boolean charging = false;
+                  if (b != null) {
+                      battery = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 100) * 100 / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+                      temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0;
+                      charging = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                  }
+                  boolean screen = ((PowerManager) c.getSystemService(Context.POWER_SERVICE)).isInteractive();
+                  boolean locked = ((KeyguardManager) c.getSystemService(Context.KEYGUARD_SERVICE)).isKeyguardLocked();
+                  inUse = screen && !locked;
+
+                  long keep = inUse ? 1500 : 700;
+                  long o = Math.min(avail - keep, total * (inUse ? 35 : 60) / 100);
+                  if (temp >= 45 || (battery < 10 && !charging)) o = 0;
+                  else if (temp >= 41 || (battery < 20 && !charging)) o /= 2;
+                  offer = Math.max(0, o);
+              }
+
+              /** Tailscale address: a 100.64.0.0/10 address on a tun interface. */
+              static String vpnIp() {
+                  try {
+                      for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                          if (!n.getName().startsWith("tun")) continue;
+                          for (InetAddress a : Collections.list(n.getInetAddresses())) {
+                              byte[] x = a.getAddress();
+                              if (x.length == 4 && (x[0] & 255) == 100 && (x[1] & 192) == 64) return a.getHostAddress();
+                          }
+                      }
+                  } catch (SocketException e) { L.fail("find Tailscale address", e); }
+                  return null;
+              }
+
+              static String info() {
+                  return Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE
+                          + "\nRAM " + avail + " free of " + total + " MB, lending " + offer + " MB"
+                          + "\nBattery " + battery + "%, " + temp + " C, " + (inUse ? "in use" : "idle");
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Phone.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Updater.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageInstaller;
+          import android.os.Build;
+          import org.json.*;
+          import java.io.*;
+          import java.net.HttpURLConnection;
+
+          /** Installs newer releases from the GitHub repository that built this app. */
+          final class Updater {
+              static void check(Context c) throws Exception {
+                  String repo = c.getString(R.string.repo);
+                  HttpURLConnection h = Net.open("https://api.github.com/repos/" + repo + "/releases/latest");
+                  if (h.getResponseCode() != 200) { L.i("update check: HTTP " + h.getResponseCode()); return; }
+                  JSONObject r = new JSONObject(Net.text(h.getInputStream()));
+                  long latest = Long.parseLong(r.getString("tag_name").substring(1));
+                  long mine = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).getLongVersionCode();
+                  if (latest <= mine) return;
+                  String url = null;
+                  JSONArray a = r.getJSONArray("assets");
+                  for (int i = 0; i < a.length(); i++)
+                      if (a.getJSONObject(i).getString("name").endsWith(".apk")) url = a.getJSONObject(i).getString("browser_download_url");
+                  if (url == null) return;
+                  L.i("updating " + mine + " -> " + latest);
+                  File apk = new File(c.getCacheDir(), "update-" + latest + ".apk");
+                  if (!apk.exists()) Net.download(url, apk);
+                  install(c, apk);
+              }
+
+              private static void install(Context c, File apk) throws Exception {
+                  PackageInstaller pi = c.getPackageManager().getPackageInstaller();
+                  PackageInstaller.SessionParams p = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                  if (Build.VERSION.SDK_INT >= 31) p.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+                  int id = pi.createSession(p);
+                  try (PackageInstaller.Session s = pi.openSession(id)) {
+                      try (InputStream in = new FileInputStream(apk); OutputStream out = s.openWrite("apk", 0, apk.length())) {
+                          byte[] buf = new byte[1 << 16];
+                          for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                          s.fsync(out);
+                      }
+                      int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                      s.commit(PendingIntent.getBroadcast(c, id, new Intent(c, InstallResult.class), flags).getIntentSender());
+                  }
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Updater.java'
+          mkdir -p project/app/src/main/java/com/oneai
+          cat > project/app/src/main/java/com/oneai/Watchdog.java <<'ONEAI_EOF'
+          package com.oneai;
+
+          import android.app.*;
+          import android.content.*;
+          import android.os.SystemClock;
+
+          /** Restarts the service after boot, after updates and about every 15 minutes. */
+          public class Watchdog extends BroadcastReceiver {
+              static void schedule(Context c) {
+                  L.step("schedule watchdog", () -> {
+                      PendingIntent p = PendingIntent.getBroadcast(c, 7, new Intent(c, Watchdog.class),
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      c.getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                              SystemClock.elapsedRealtime() + 15 * 60000, p);
+                  });
+              }
+
+              @Override public void onReceive(Context c, Intent i) {
+                  L.init(c);
+                  L.i("watchdog " + i.getAction());
+                  schedule(c);
+                  Node.start(c);
+              }
+          }
+          ONEAI_EOF
+          echo 'wrote app/src/main/java/com/oneai/Watchdog.java'
+          mkdir -p project/.
+          cat > project/build.gradle <<'ONEAI_EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          ONEAI_EOF
+          echo 'wrote build.gradle'
+          mkdir -p project/.
+          cat > project/gradle.properties <<'ONEAI_EOF'
+          org.gradle.jvmargs=-Xmx3g
+          ONEAI_EOF
+          echo 'wrote gradle.properties'
+          mkdir -p project/.
+          cat > project/settings.gradle <<'ONEAI_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "oneai"
+          include ':app'
+          ONEAI_EOF
+          echo 'wrote settings.gradle'
+      - name: Build (logs every step, keeps going after errors)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          D="$PWD/debug.txt"
+          : > "$D"
+          FAILED=""
+          run() {
+            name="$1"; shift
+            echo "===== STEP: $name" | tee -a "$D"
+            "$@" > step.log 2>&1
+            code=$?
+            cat step.log
+            if [ $code -ne 0 ]; then
+              echo "ERROR in step '$name' (code $code)" | tee -a "$D"
+              grep -iE 'error|fail|wrong|exception' step.log | head -60 >> "$D"
+              tail -30 step.log >> "$D"
+              FAILED="$FAILED [$name]"
+            else
+              echo "OK: $name" >> "$D"
+            fi
+          }
+
+          SIGNED=no
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | tr -d ' \n\r' | base64 -d > "$PWD/key.p12"
+            run "check signing key" keytool -list -keystore "$PWD/key.p12" -storepass oneaipass -alias oneai
+            if [ $? -eq 0 ] && ! echo "$FAILED" | grep -q signing; then SIGNED=yes; export KS_FILE="$PWD/key.p12"; fi
+          else
+            echo "ERROR: secret KEYSTORE_B64 is missing, so no release or auto-update" | tee -a "$D"
+            FAILED="$FAILED [signing key]"
+          fi
+
+          run "download llama.cpp" git clone --depth 1 --branch b13729 https://github.com/ggml-org/llama.cpp llama
+          run "configure engine" cmake -S llama -B llama/out \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_RPC=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF
+          run "compile engine" cmake --build llama/out --target ggml-rpc-server llama-server -j 4
+
+          LIBS=project/app/src/main/jniLibs/arm64-v8a
+          mkdir -p $LIBS
+          STRIP="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          run "pack rpc program" cp llama/out/bin/ggml-rpc-server $LIBS/librpc.so
+          run "pack server program" cp llama/out/bin/llama-server $LIBS/libsrv.so
+          run "shrink programs" $STRIP $LIBS/librpc.so $LIBS/libsrv.so
+
+          run "build app" gradle -p project assembleRelease --continue --stacktrace
+          APK=project/app/build/outputs/apk/release/app-release.apk
+          run "find APK" test -f $APK
+          [ -f $APK ] && cp $APK oneai.apk
+
+          if [ -z "$FAILED" ] && [ "$SIGNED" = yes ]; then
+            run "publish release" gh release create "v$GITHUB_RUN_NUMBER" oneai.apk debug.txt \
+              --repo "$GITHUB_REPOSITORY" --title "One AI 1.$GITHUB_RUN_NUMBER" --notes "Automatic build"
+          fi
+          echo "===== FAILED STEPS: ${FAILED:-none}" | tee -a "$D"
+          [ -z "$FAILED" ]
+      - name: Save debug file and APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-and-apk
+          path: |
+            debug.txt
+            oneai.apk
